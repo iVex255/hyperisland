@@ -163,7 +163,7 @@ fun HyperIslandDashboard(
 
             PermissionCard(
                 title = "Notification Access",
-                description = "Required to mirror notification media and controls.",
+                description = "Required to mirror notifications and control media playback.",
                 granted = notificationAccessGranted,
                 onOpenSettings = {
                     context.startActivity(Permissions.notificationAccessSettingsIntent())
@@ -295,9 +295,9 @@ fun HyperIslandDashboard(
             }
 
             Text(
-                text = "Phase 2 · Accessibility overlay engine, HyperOS 4 soft-glass " +
-                    "physics and charging events are live. Media and notification " +
-                    "mirroring arrive in Phase 3.",
+                text = "Phase 3 · Charging, media sessions and notifications are all " +
+                    "mirrored. Two live activities at once render as a split pill " +
+                    "with a detached bubble.",
                 style = MaterialTheme.typography.bodySmall,
                 color = HyperColors.TextSecondary,
                 modifier = Modifier.padding(horizontal = 4.dp)

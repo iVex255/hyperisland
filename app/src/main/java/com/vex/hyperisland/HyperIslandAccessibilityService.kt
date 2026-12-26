@@ -108,7 +108,14 @@ class HyperIslandAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Phase 3 will use these events for foreground-app awareness.
+        if (event == null) return
+        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+
+        // Track the foreground app so the notification listener can skip
+        // mirroring anything the user can already see on screen.
+        val packageName = event.packageName?.toString() ?: return
+        if (packageName == this.packageName) return
+        HyperNotificationListener.foregroundPackage = packageName
     }
 
     override fun onInterrupt() {
@@ -189,13 +196,25 @@ class HyperIslandAccessibilityService : AccessibilityService() {
 
             if (expanded) {
                 // Full-bleed scrim so a tap "outside" the card can dismiss it.
+                // The bubble is drawn inside the card's own bounds here.
                 width = WindowManager.LayoutParams.MATCH_PARENT
                 height = WindowManager.LayoutParams.MATCH_PARENT
                 x = 0
                 y = 0
             } else {
-                width = currentSettings.pillWidth.dpToPx()
-                height = currentSettings.pillHeight.dpToPx()
+                // The compact window has to be wide enough for the pill *plus*
+                // the detached split bubble parked beside it, otherwise the
+                // bubble would be clipped by the window bounds.
+                val sideAllowance = if (state.hasSplit) {
+                    (IslandStyle.BUBBLE_GAP_DP + IslandStyle.BUBBLE_DP).toInt().dpToPx()
+                } else {
+                    0
+                }
+                width = currentSettings.pillWidth.dpToPx() + sideAllowance * 2
+                height = maxOf(
+                    currentSettings.pillHeight,
+                    IslandStyle.BUBBLE_DP.toInt() + 6,
+                ).dpToPx()
                 x = currentSettings.xOffset.dpToPx()
                 y = currentSettings.yOffset.dpToPx()
             }
@@ -324,15 +343,23 @@ private fun IslandOverlayContent() {
     HyperIslandComposable(
         state = state,
         settings = settings,
-        onTapIsland = {
-            if (state.size == IslandSize.Expanded) {
-                IslandStateManager.collapse()
-            } else {
-                IslandStateManager.expand()
+        onTapIsland = { target ->
+            when {
+                state.size == IslandSize.Expanded -> IslandStateManager.collapse()
+                // Tapping the bubble opens a card for whichever activity it holds,
+                // so the secondary activity can be inspected too.
+                target == IslandTapTarget.Split -> {
+                    val splitActivity = state.splitActivity
+                    IslandStateManager.expand(activity = splitActivity)
+                }
+
+                else -> IslandStateManager.expand()
             }
         },
         onDismiss = { IslandStateManager.collapse() },
         expandedWindow = state.size == IslandSize.Expanded,
+        onMediaAction = { action -> HyperNotificationListener.dispatchMedia(action) },
+        onNotificationDismiss = { IslandStateManager.clearNotification() },
     )
 }
 
