@@ -1,6 +1,7 @@
 package com.vex.hyperisland
 
 import android.content.Context
+import android.widget.FrameLayout
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -17,19 +18,21 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 
 /**
- * A [ComposeView] that brings its own owners.
+ * Host view for the overlay's Compose content.
  *
- * A plain [ComposeView] cannot be attached straight to the WindowManager from a
+ * A plain `ComposeView` cannot be attached straight to the WindowManager from a
  * Service: Compose requires a `ViewTreeLifecycleOwner`, a
  * `ViewTreeViewModelStoreOwner` and a `ViewTreeSavedStateRegistryOwner` on the
  * view tree, otherwise `AbstractComposeView` throws on first composition.
  *
- * The accessibility service is none of those things, so this view hosts a
- * minimal registry of its own, driven by the service as the window is attached
- * and removed.
+ * The accessibility service is none of those things (and `ComposeView` itself
+ * is final, so it cannot be subclassed), so this [FrameLayout] container
+ * implements the three owner interfaces and hosts the `ComposeView` child. The
+ * owner tags are set on the container, so the child resolves them by walking
+ * up the view tree.
  */
-class IslandComposeView(context: Context) :
-    ComposeView(context),
+class IslandOverlayHost(context: Context) :
+    FrameLayout(context),
     LifecycleOwner,
     ViewModelStoreOwner,
     SavedStateRegistryOwner {
@@ -37,13 +40,14 @@ class IslandComposeView(context: Context) :
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val store = ViewModelStore()
     private val savedStateController = SavedStateRegistryController.create(this)
+    private val composeView = ComposeView(context)
 
     private var contentInstalled = false
 
     init {
-        // The composition must survive detach/re-attach cycles driven by the
-        // window state machine, so only dispose it with the lifecycle.
-        setViewCompositionStrategy(
+        // The composition must survive the detach/re-attach cycles driven by the
+        // window state machine, so only dispose it with this lifecycle.
+        composeView.setViewCompositionStrategy(
             ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed
         )
 
@@ -54,15 +58,23 @@ class IslandComposeView(context: Context) :
         setViewTreeLifecycleOwner(this)
         setViewTreeViewModelStoreOwner(this)
         setViewTreeSavedStateRegistryOwner(this)
+
+        addView(
+            composeView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
     }
 
     /**
      * Installs the Compose content once, then resumes the lifecycle. Safe to
-     * call again if the same view is re-attached to the window.
+     * call again if the same host is re-attached to the window.
      */
     fun setIslandContent(content: @Composable () -> Unit) {
         if (!contentInstalled) {
-            setContent(content)
+            composeView.setContent(content)
             contentInstalled = true
         }
         lifecycleRegistry.currentState = Lifecycle.State.RESUMED

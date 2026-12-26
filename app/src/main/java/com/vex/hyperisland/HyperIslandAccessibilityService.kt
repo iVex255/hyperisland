@@ -42,7 +42,7 @@ class HyperIslandAccessibilityService : AccessibilityService() {
     private lateinit var windowManager: WindowManager
     private lateinit var preferences: IslandPreferences
 
-    private var islandView: IslandComposeView? = null
+    private var islandView: IslandOverlayHost? = null
 
     /** Latest persisted geometry, mirrored from DataStore. */
     private var currentSettings: IslandSettings = IslandSettings()
@@ -181,8 +181,10 @@ class HyperIslandAccessibilityService : AccessibilityService() {
             }
 
             // Android 12+: real background blur behind the translucent pill.
+            // `setBackgroundBlurRadius` is a hidden API not present in the
+            // public compile-time stubs, so the field is set reflectively.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setBackgroundBlurRadius(BLUR_RADIUS)
+                setBlurRadiusCompat(this, BLUR_RADIUS)
             }
 
             if (expanded) {
@@ -205,7 +207,7 @@ class HyperIslandAccessibilityService : AccessibilityService() {
         if (windowAttached) return
         val state = IslandStateManager.current
 
-        val view = islandView ?: IslandComposeView(this).also { islandView = it }
+        val view = islandView ?: IslandOverlayHost(this).also { islandView = it }
         val params = buildLayoutParams(state)
 
         view.setIslandContent {
@@ -290,6 +292,26 @@ class HyperIslandAccessibilityService : AccessibilityService() {
         /** True when the accessibility overlay service is currently running. */
         var isRunning: Boolean = false
             private set
+
+        /**
+         * Calls the hidden `WindowManager.LayoutParams#setBackgroundBlurRadius`
+         * (Android 12+). It is not part of the public SDK stubs, so a lookup is
+         * used instead of a direct call.
+         */
+        private fun setBlurRadiusCompat(
+            params: WindowManager.LayoutParams,
+            radius: Int,
+        ) {
+            try {
+                val method = WindowManager.LayoutParams::class.java.getMethod(
+                    "setBackgroundBlurRadius",
+                    Integer.TYPE,
+                )
+                method.invoke(params, radius)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Background blur unavailable on this platform", t)
+            }
+        }
     }
 }
 

@@ -17,9 +17,9 @@ What works today:
   `LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES`, plus `setBackgroundBlurRadius(30)` on
   Android 12+). The window is attached, resized and removed as island state changes, and
   its geometry follows `IslandPreferences` live.
-- `IslandComposeView` — a `ComposeView` that supplies its own `LifecycleOwner`,
-  `ViewModelStoreOwner` and `SavedStateRegistryOwner` so Compose can compose inside a
-  service-owned window.
+- `IslandOverlayHost` — a `FrameLayout` hosting a `ComposeView` and supplying its own
+  `LifecycleOwner`, `ViewModelStoreOwner` and `SavedStateRegistryOwner`, so Compose can
+  compose inside a service-owned window (`ComposeView` is final and cannot be subclassed).
 - `IslandState` / `IslandStateManager` — a singleton `StateFlow` state machine with
   `Hidden` / `Compact` / `Expanded` sizes and `Idle` / `Charging` / `Notification` /
   `Media` / `Test` activities.
@@ -79,7 +79,7 @@ What works today:
 | `IslandState.kt` | Immutable island state model |
 | `IslandStateManager.kt` | Singleton `StateFlow` state machine |
 | `HyperIslandComposable.kt` | HyperOS 4 soft-glass island UI |
-| `IslandOwnerHost.kt` | ComposeView with service-hosted owners |
+| `IslandOverlayHost.kt` | FrameLayout hosting the ComposeView + owners |
 | `HyperIslandAccessibilityService.kt` | Overlay window + charging receiver |
 | `Permissions.kt` | Permission detection + settings intents |
 
