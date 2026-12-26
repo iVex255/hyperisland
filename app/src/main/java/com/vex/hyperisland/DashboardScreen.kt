@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -423,6 +424,7 @@ private fun IslandPreview(settings: IslandSettings) {
 
         Box(
             modifier = Modifier
+                .offset(x = previewX.dp, y = previewY.dp)
                 .size(width = settings.pillWidth.dp, height = settings.pillHeight.dp)
                 .clip(RoundedCornerShape(percent = 50))
                 .background(Color.Black)
