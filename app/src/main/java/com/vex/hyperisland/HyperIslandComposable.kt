@@ -269,7 +269,7 @@ private fun IslandSurface(
         targetValue = when {
             splitActivity == null -> 0.dp
             expanded -> width / 2 - bubbleSize / 2 - gap / 2
-            else -> bubbleSide * (width / 2 + gap + bubbleSize / 2)
+            else -> (width / 2 + gap + bubbleSize / 2) * bubbleSide
         },
         animationSpec = IslandStyle.bubblePhysics(),
         label = "bubbleOffsetX",
@@ -322,7 +322,7 @@ private fun IslandSurface(
                 modifier = Modifier
                     .offset(
                         x = bubbleOffsetX,
-                        y = bubbleOffsetY + drift * IslandStyle.BUBBLE_BOUNCE_DP.dp,
+                        y = bubbleOffsetY + IslandStyle.BUBBLE_BOUNCE_DP.dp * drift,
                     )
                     .size(bubbleSize)
                     .graphicsLayer {
@@ -1002,31 +1002,49 @@ private fun EqualizerBars(
 ) {
     val transition = rememberInfiniteTransition(label = "equalizer")
 
-    val phases = listOf(0L, 260L, 520L)
-    val animated = phases.mapIndexed { index, phase ->
-        val value by transition.animateFloat(
-            initialValue = if (index % 2 == 0) 0.35f else 0.55f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 620, delayMillis = phase.toInt()),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "bar$index",
-        )
-        value
-    }
+    // Three bars on staggered phase offsets, so the loop never looks like a
+    // single pulsing block.
+    val bar0 = transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 620, delayMillis = 0),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "bar0",
+    )
+    val bar1 = transition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 620, delayMillis = 260),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "bar1",
+    )
+    val bar2 = transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 620, delayMillis = 520),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "bar2",
+    )
+
+    val bars = listOf(bar0.value, bar1.value, bar2.value)
 
     Row(
         verticalAlignment = Alignment.Bottom,
         horizontalArrangement = Arrangement.spacedBy(barWidth),
         modifier = Modifier.height(height),
     ) {
-        animated.forEachIndexed { index, scale ->
-            val target = if (active) scale else 0.28f
+        bars.forEach { scale ->
+            val target = if (active) scale else RESTING_BAR_SCALE
             val fraction by animateFloatAsState(
                 targetValue = target,
                 animationSpec = tween(durationMillis = 180),
-                label = "barHeight$index",
+                label = "barHeight",
             )
             Box(
                 modifier = Modifier
@@ -1038,6 +1056,9 @@ private fun EqualizerBars(
         }
     }
 }
+
+/** Height the equalizer bars rest at while playback is paused. */
+private const val RESTING_BAR_SCALE = 0.28f
 
 /** Sleek hairline progress bar used for downloads and other ongoing work. */
 @Composable

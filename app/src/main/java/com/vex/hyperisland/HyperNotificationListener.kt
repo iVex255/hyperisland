@@ -172,7 +172,7 @@ class HyperNotificationListener : NotificationListenerService() {
     /** True for ongoing notifications that carry something worth mirroring. */
     private fun isUsefulOngoing(notification: Notification): Boolean {
         if (hasProgress(notification)) return true
-        if (notification.extras?.getBoolean(Notification.EXTRA_CHRONOMETER) == true) return true
+        if (notification.extras?.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER) == true) return true
         return notification.category == Notification.CATEGORY_STOPWATCH ||
             notification.category == Notification.CATEGORY_CALL ||
             notification.category == Notification.CATEGORY_NAVIGATION
@@ -201,8 +201,11 @@ class HyperNotificationListener : NotificationListenerService() {
             -1
         }
 
-        val chronometerBase = if (extras.getBoolean(Notification.EXTRA_CHRONOMETER)) {
-            extras.getLong(Notification.EXTRA_CHRONOMETER_BASE, 0L)
+        // Timers are flagged with EXTRA_SHOW_CHRONOMETER; the platform stores
+        // their base under EXTRA_CHRONOMETER_BASE, which is hidden, so the key
+        // is read by name.
+        val chronometerBase = if (extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER)) {
+            extras.getLong(EXTRA_CHRONOMETER_BASE, 0L)
         } else {
             0L
         }
@@ -257,10 +260,17 @@ class HyperNotificationListener : NotificationListenerService() {
         /** A notification re-posted inside this window is treated as a duplicate. */
         private const val REPOST_WINDOW_MS = 750L
 
-        /** Active listener instance while connected; null otherwise. */
+        /** Hidden Extras key holding a chronometer notification's base time. */
+        private const val EXTRA_CHRONOMETER_BASE = "android.chronometerBase"
+
+        /**
+         * Active listener instance while connected; null otherwise.
+         *
+         * Written by the listener's own lifecycle callbacks, read by the
+         * accessibility service, so it is deliberately not `private set`.
+         */
         @Volatile
         var instance: HyperNotificationListener? = null
-            private set
 
         /**
          * Package of the app currently in the foreground. Written by the
