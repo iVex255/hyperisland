@@ -7,8 +7,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Icon
-import android.os.Handler
-import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
@@ -43,17 +41,11 @@ class HyperNotificationListener : NotificationListenerService() {
     @Volatile
     private var settings: IslandSettings = IslandSettings()
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-
     /** Last mirrored notification, so a re-post of the same key is ignored. */
     private var lastPostedKey: String = ""
     private var lastPostedAt: Long = 0L
 
-    /** Drops the mirrored notification once nobody is looking at it any more. */
-    private val expireNotification = Runnable { IslandStateManager.clearNotification() }
-
     /* -------------------------------------------------------------- lifecycle */
-
     override fun onCreate() {
         super.onCreate()
         val preferences = IslandPreferences(applicationContext)
@@ -90,14 +82,12 @@ class HyperNotificationListener : NotificationListenerService() {
     override fun onListenerDisconnected() {
         connected = false
         instance = null
-        mainHandler.removeCallbacks(expireNotification)
         mediaController?.stop()
         IslandStateManager.clearNotification()
         super.onListenerDisconnected()
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(expireNotification)
         mediaController?.stop()
         mediaController = null
         connected = false
@@ -120,12 +110,9 @@ class HyperNotificationListener : NotificationListenerService() {
 
         lastPostedKey = sbn.key
         lastPostedAt = System.currentTimeMillis()
+        // The manager owns the 4 second auto-dismiss countdown, so a re-post
+        // cannot start a competing timer that dismisses the newer notification.
         IslandStateManager.onNotification(snapshot, expanded = settings.autoExpand)
-
-        // Notifications linger in the compact pill, then fall back to whatever
-        // else is live (media, charging) instead of sticking around forever.
-        mainHandler.removeCallbacks(expireNotification)
-        mainHandler.postDelayed(expireNotification, IslandStateManager.NOTIFICATION_LINGER_MS)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
@@ -133,7 +120,6 @@ class HyperNotificationListener : NotificationListenerService() {
         val current = IslandStateManager.current.notification ?: return
         if (current.key != sbn.key) return
 
-        mainHandler.removeCallbacks(expireNotification)
         IslandStateManager.clearNotification()
     }
 

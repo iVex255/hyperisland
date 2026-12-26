@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.os.BatteryManager
 import android.os.Build
 import android.util.Log
@@ -31,9 +32,12 @@ import kotlinx.coroutines.launch
  *
  * Responsibilities:
  *  - attach / detach the Compose window as [IslandState] becomes visible,
- *  - keep the window geometry in sync with [IslandPreferences],
- *  - listen for charging events so the island can react to the plug,
- *  - apply HyperOS 4 style background blur (Android 12+).
+ *  - size that window once — it is a fixed, fully transparent container, so
+ *    opening and closing the card is a pure Compose animation (see
+ *    [buildLayoutParams] for why the window is never resized),
+ *  - restrict the touchable region to what is actually drawn, so the invisible
+ *    part of the container never swallows touches meant for the app below,
+ *  - listen for charging events so the island can react to the plug.
  */
 class HyperIslandAccessibilityService : AccessibilityService() {
 
@@ -142,24 +146,39 @@ class HyperIslandAccessibilityService : AccessibilityService() {
 
     /* -------------------------------------------------------------- observe */
 
-    /** Keeps window geometry (and therefore the pill size) in sync with settings. */
+    /**
+     * Keeps the window geometry in sync with settings.
+     *
+     * A settings edit is the one moment the window does have to change size (a
+     * wider pill or a lower offset means a taller container), and it happens
+     * long after any animation, so re-adding the window is acceptable here.
+     */
     private fun observeSettings() {
         scope.launch {
             preferences.settings.collect { settings ->
                 if (settings != currentSettings) {
                     currentSettings = settings
-                    updateWindowLayout()
+                    reattachWindow()
                 }
             }
         }
     }
 
-    /** Attaches / detaches / resizes the window as the island state changes. */
+    /**
+     * Attaches / detaches the window as the island state changes.
+     *
+     * Nothing is relaid out here: the window keeps one fixed geometry for its
+     * whole lifetime, and the only thing that follows the state is which part
+     * of it accepts touches. That is what removes the resize stutter — a
+     * `updateViewLayout` per frame would make the WindowManager re-measure and
+     * re-composite the surface underneath the animation.
+     */
     private fun observeState() {
         scope.launch {
             IslandStateManager.state.collect { state ->
                 if (state.isVisible) {
-                    if (!windowAttached) attachWindow() else updateWindowLayout()
+                    if (!windowAttached) attachWindow()
+                    updateTouchableRegion(state)
                 } else if (windowAttached) {
                     detachWindow()
                 }
@@ -169,11 +188,32 @@ class HyperIslandAccessibilityService : AccessibilityService() {
 
     /* --------------------------------------------------------------- window */
 
+    /**
+     * The one and only geometry the overlay window ever uses.
+     *
+     * It is a fixed, fully transparent container that is wide enough for the
+     * expanded card and tall enough for both the card and the split bubble that
+     * hangs off it. The island itself is drawn at the top-centre of it and
+     * everything else stays empty, which means:
+     *
+     *  - opening / closing the card never touches the WindowManager, so the
+     *    geometry animation is a plain Compose spring with no relayout, no
+     *    surface resize and therefore no stutter;
+     *  - the compact pill keeps the same screen position it had before,
+     *    because the compact layout is anchored to the top of the container and
+     *    follows [IslandSettings.yOffset] — the container simply extends below
+     *    it (and slightly to the sides, for the split bubble);
+     *  - the container is transparent and never focused, so it cannot change
+     *    what the app underneath looks like.
+     *
+     * The invisible remainder is kept from stealing touches by
+     * [updateTouchableRegion].
+     */
     @SuppressLint("RtlHardcoded")
-    private fun buildLayoutParams(state: IslandState): WindowManager.LayoutParams {
-        val expanded = state.size == IslandSize.Expanded
+    private fun buildLayoutParams(): WindowManager.LayoutParams {
+        val metrics = resources.displayMetrics
 
-        val params = WindowManager.LayoutParams().apply {
+        return WindowManager.LayoutParams().apply {
             type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
             flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -187,47 +227,82 @@ class HyperIslandAccessibilityService : AccessibilityService() {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
 
-            // Android 12+: real background blur behind the translucent pill.
-            // `setBackgroundBlurRadius` is a hidden API not present in the
-            // public compile-time stubs, so the field is set reflectively.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setBlurRadiusCompat(this, BLUR_RADIUS)
-            }
-
-            if (expanded) {
-                // Full-bleed scrim so a tap "outside" the card can dismiss it.
-                // The bubble is drawn inside the card's own bounds here.
-                width = WindowManager.LayoutParams.MATCH_PARENT
-                height = WindowManager.LayoutParams.MATCH_PARENT
-                x = 0
-                y = 0
-            } else {
-                // The compact window has to be wide enough for the pill *plus*
-                // the detached split bubble parked beside it, otherwise the
-                // bubble would be clipped by the window bounds.
-                val sideAllowance = if (state.hasSplit) {
-                    (IslandStyle.BUBBLE_GAP_DP + IslandStyle.BUBBLE_DP).toInt().dpToPx()
-                } else {
-                    0
-                }
-                width = currentSettings.pillWidth.dpToPx() + sideAllowance * 2
-                height = maxOf(
-                    currentSettings.pillHeight,
-                    IslandStyle.BUBBLE_DP.toInt() + 6,
-                ).dpToPx()
-                x = currentSettings.xOffset.dpToPx()
-                y = currentSettings.yOffset.dpToPx()
-            }
+            // Full screen width, so the expanded card is never clipped and its
+            // dismiss scrim can span the whole top of the display.
+            width = WindowManager.LayoutParams.MATCH_PARENT
+            height = (IslandStyle.containerHeightDp(currentSettings) * metrics.density)
+                .toInt()
+                .coerceAtLeast(1)
+            // The pill's own offsets are applied inside the composition: that is
+            // what lets the pill glide between its resting and expanded position
+            // instead of being repositioned by the WindowManager.
+            x = 0
+            y = 0
         }
-        return params
+    }
+
+    /**
+     * Points the window's touchable region at whatever is actually on screen.
+     *
+     * Only ever called on a state or settings change — never per frame — so the
+     * hit area follows the card's rest position, not its mid-flight geometry.
+     * The two ends of the animation are the only places a tap can start from.
+     */
+    private fun updateTouchableRegion(state: IslandState) {
+        val view = islandView ?: return
+        view.setTouchableRegion(touchableRegionFor(view, state))
+    }
+
+    /**
+     * The area of the fixed-size container that should accept touches.
+     *
+     * Derived from the same numbers the composition lays the pill out with, so
+     * it needs no coordination with the Compose tree:
+     *  - the island is centred horizontally in the container,
+     *  - its top edge sits at [IslandSettings.yOffset],
+     *  - the split bubble parks beside the pill and drifts by
+     *    [IslandStyle.BUBBLE_BOUNCE_DP], which the region allows for up front
+     *    instead of tracking it frame by frame.
+     */
+    private fun touchableRegionFor(view: IslandOverlayHost, state: IslandState): Rect? {
+        // Expanded: the card needs a full-width scrim to catch "tap outside to
+        // dismiss", so the whole container stays touchable.
+        if (state.size == IslandSize.Expanded) return null
+
+        if (view.width <= 0 || view.height <= 0) return null
+
+        val density = resources.displayMetrics.density
+        val pillW = currentSettings.pillWidth * density
+        val cardH = maxOf(currentSettings.pillHeight.toFloat(), IslandStyle.BUBBLE_DP) * density
+        // A few dp of slack: a 36dp pill is under the 48dp touch target, and the
+        // bounce travel would otherwise slide the bubble out of its own region.
+        val slop = TOUCH_SLOP_DP * density
+
+        val centerX = view.width / 2f
+        val halfPill = pillW / 2f
+        val bubbleReach = if (state.hasSplit) {
+            (IslandStyle.BUBBLE_GAP_DP + IslandStyle.BUBBLE_DP) * density -
+                IslandStyle.BUBBLE_BOUNCE_DP * density + slop
+        } else {
+            0f
+        }
+        val top = currentSettings.yOffset * density
+        val drift = if (state.hasSplit) IslandStyle.BUBBLE_BOUNCE_DP * density else 0f
+
+        val region = Rect(
+            (centerX - halfPill - bubbleReach - slop).toInt().coerceAtLeast(0),
+            (top - slop - drift).toInt().coerceAtLeast(0),
+            (centerX + halfPill + bubbleReach + slop).toInt().coerceAtMost(view.width),
+            (top + cardH + slop + drift).toInt().coerceAtMost(view.height),
+        )
+        return region.takeIf { !it.isEmpty } ?: Rect(0, 0, view.width, view.height)
     }
 
     private fun attachWindow() {
         if (windowAttached) return
-        val state = IslandStateManager.current
 
         val view = islandView ?: IslandOverlayHost(this).also { islandView = it }
-        val params = buildLayoutParams(state)
+        val params = buildLayoutParams()
 
         view.setIslandContent {
             IslandOverlayContent()
@@ -241,18 +316,33 @@ class HyperIslandAccessibilityService : AccessibilityService() {
             Log.w(TAG, "Unable to attach island window", t)
             windowAttached = false
             isRunning = false
+            return
         }
+
+        // The view tree has no bounds until its first traversal, and the
+        // touchable region is expressed in those bounds, so the region is
+        // refined once the host has been measured.
+        view.post { updateTouchableRegion(IslandStateManager.current) }
     }
 
-    private fun updateWindowLayout() {
+    /**
+     * Re-adds the window so a geometry change (a settings edit) is applied at
+     * once. `updateViewLayout` is avoided on purpose: it re-measures the whole
+     * window and re-composites the surface, which is exactly the hitch the
+     * fixed-size container exists to avoid. It only ever runs on a settings
+     * change, never during an animation.
+     */
+    private fun reattachWindow() {
         if (!windowAttached) return
         val view = islandView ?: return
-        val params = buildLayoutParams(IslandStateManager.current)
         try {
-            windowManager.updateViewLayout(view, params)
+            windowManager.removeViewImmediate(view)
         } catch (t: Throwable) {
-            Log.w(TAG, "Unable to update island window", t)
+            Log.w(TAG, "Unable to reattach island window", t)
+            return
         }
+        windowAttached = false
+        attachWindow()
     }
 
     /**
@@ -301,36 +391,15 @@ class HyperIslandAccessibilityService : AccessibilityService() {
         return currentBatteryIntent()?.batteryPercent() ?: 0
     }
 
-    private fun Int.dpToPx(): Int =
-        (this * resources.displayMetrics.density).toInt().coerceAtLeast(1)
-
     companion object {
         private const val TAG = "HyperIsland"
-        private const val BLUR_RADIUS = 30
+
+        /** Slack around the pill's touchable region so it clears the 48dp target. */
+        private const val TOUCH_SLOP_DP = 8f
 
         /** True when the accessibility overlay service is currently running. */
         var isRunning: Boolean = false
             private set
-
-        /**
-         * Calls the hidden `WindowManager.LayoutParams#setBackgroundBlurRadius`
-         * (Android 12+). It is not part of the public SDK stubs, so a lookup is
-         * used instead of a direct call.
-         */
-        private fun setBlurRadiusCompat(
-            params: WindowManager.LayoutParams,
-            radius: Int,
-        ) {
-            try {
-                val method = WindowManager.LayoutParams::class.java.getMethod(
-                    "setBackgroundBlurRadius",
-                    Integer.TYPE,
-                )
-                method.invoke(params, radius)
-            } catch (t: Throwable) {
-                Log.w(TAG, "Background blur unavailable on this platform", t)
-            }
-        }
     }
 }
 
@@ -360,6 +429,7 @@ private fun IslandOverlayContent() {
         expandedWindow = state.size == IslandSize.Expanded,
         onMediaAction = { action -> HyperNotificationListener.dispatchMedia(action) },
         onNotificationDismiss = { IslandStateManager.clearNotification() },
+        onExpandedInteraction = { IslandStateManager.keepNotificationAlive() },
     )
 }
 

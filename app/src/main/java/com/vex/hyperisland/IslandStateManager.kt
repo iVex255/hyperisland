@@ -3,6 +3,8 @@ package com.vex.hyperisland
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,8 +26,16 @@ object IslandStateManager {
     /** How long an automatically expanded island stays open before collapsing. */
     const val AUTO_COLLAPSE_MS = 5_000L
 
-    /** How long a mirrored notification stays in the compact pill. */
-    const val NOTIFICATION_LINGER_MS = 7_000L
+    /** How long the charging pill stays on screen after the plug goes in. */
+    const val CHARGING_VISIBLE_MS = 3_000L
+
+    /**
+     * How long a mirrored notification stays before dismissing itself.
+     *
+     * Owned here rather than by [HyperNotificationListener] so the two timers
+     * that exist (this one and the expansion keep-alive) cannot disagree.
+     */
+    const val NOTIFICATION_VISIBLE_MS = 4_000L
 
     private val _state = MutableStateFlow(IslandState.Hidden)
 
@@ -37,6 +47,41 @@ object IslandStateManager {
 
     private var lastMedia: IslandMedia? = null
     private var lastNotification: IslandNotification? = null
+
+    /** True while the charging pill is allowed on screen (3s window). */
+    private var chargingVisible: Boolean = false
+
+    /** True while the notification pill is allowed on screen (4s window). */
+    private var notificationActive: Boolean = false
+
+    private val handler = Handler(Looper.getMainLooper())
+
+    /** Collapses the transient charging pill once [CHARGING_VISIBLE_MS] elapsed. */
+    private val expireCharging = Runnable {
+        chargingVisible = false
+        _state.update { current ->
+            if (current.activity != IslandActivity.Charging) return@update current
+            // Fall back to whatever else is live — media playing, a fresh
+            // notification — otherwise the window is hidden entirely.
+            val fallback = liveActivities().firstOrNull { it != IslandActivity.Charging }
+            if (fallback == null) {
+                IslandState.Hidden
+            } else {
+                current.copy(
+                    size = IslandSize.Compact,
+                    activity = fallback,
+                    title = null,
+                    subtitle = null,
+                ).withSplit()
+            }
+        }
+    }
+
+    /** Dismisses a mirrored notification once [NOTIFICATION_VISIBLE_MS] elapsed. */
+    private val expireNotification = Runnable {
+        notificationActive = false
+        clearNotification()
+    }
 
     // ---------------------------------------------------------------- queries
 
@@ -55,6 +100,10 @@ object IslandStateManager {
 
     /** Removes the window entirely, keeping the event caches so a re-attach repaints. */
     fun hide() {
+        chargingVisible = false
+        notificationActive = false
+        handler.removeCallbacks(expireCharging)
+        handler.removeCallbacks(expireNotification)
         _state.value = IslandState.Hidden
     }
 
@@ -74,7 +123,12 @@ object IslandStateManager {
         }
     }
 
-    /** Collapses back to the resting pill, clearing transient activity content. */
+    /**
+     * Collapses back to the resting pill, clearing transient activity content.
+     *
+     * A charging pill that is still inside its [CHARGING_VISIBLE_MS] window
+     * keeps the island attached: only the card collapses.
+     */
     fun collapse() {
         _state.update { current ->
             if (!current.isVisible) {
@@ -103,7 +157,7 @@ object IslandStateManager {
             batteryPercent = _state.value.batteryPercent,
             isCharging = _state.value.isCharging,
             title = "Test Island",
-            subtitle = "HyperOS 4 soft glass · live preview",
+            subtitle = "HyperOS 4 · OLED black · live preview",
             media = lastMedia,
             notification = lastNotification,
             splitActivity = secondaryActivity(IslandActivity.Test),
@@ -122,6 +176,7 @@ object IslandStateManager {
      */
     fun onBatteryEvent(percent: Int, charging: Boolean, expanded: Boolean = false) {
         val transitionedToCharging = charging && !lastCharging
+        val transitionedOffCharging = !charging && lastCharging
         val changed = percent != lastBatteryPercent || charging != lastCharging
         lastBatteryPercent = percent
         lastCharging = charging
@@ -129,11 +184,33 @@ object IslandStateManager {
         // Battery broadcasts fire constantly; only react to real transitions.
         if (!changed) return
 
+        if (transitionedOffCharging) {
+            // Unplugged: stop the countdown so a later plug starts a fresh one.
+            chargingVisible = false
+            handler.removeCallbacks(expireCharging)
+        }
+
+        // A fresh plug starts the transient charging window: the pill shows for
+        // CHARGING_VISIBLE_MS and then dismisses itself instead of camping on
+        // screen for as long as the cable stays in.
+        if (transitionedToCharging) {
+            chargingVisible = true
+            handler.removeCallbacks(expireCharging)
+            handler.postDelayed(expireCharging, CHARGING_VISIBLE_MS)
+        }
+
+        if (charging && !chargingVisible && !transitionedToCharging) {
+            // Already plugged in and the window has passed: only cache the new
+            // percentage so the pill paints the right level when it next shows.
+            _state.update { it.copy(batteryPercent = percent, isCharging = charging) }
+            return
+        }
+
         _state.update { current ->
             val size = when {
                 current.size == IslandSize.Expanded -> IslandSize.Expanded
                 expanded && transitionedToCharging -> IslandSize.Expanded
-                charging -> IslandSize.Compact
+                charging && chargingVisible -> IslandSize.Compact
                 current.isVisible -> IslandSize.Compact
                 else -> current.size
             }
@@ -232,14 +309,32 @@ object IslandStateManager {
     fun onNotification(notification: IslandNotification?, expanded: Boolean = false) {
         if (notification == null) {
             lastNotification = null
+            notificationActive = false
+            handler.removeCallbacks(expireNotification)
             _state.update { current ->
                 if (current.activity == IslandActivity.Notification) {
                     val fallback = fallbackActivity(IslandActivity.Notification)
-                    current.copy(
-                        notification = null,
-                        activity = fallback ?: IslandActivity.Idle,
-                        size = if (fallback == null) IslandSize.Compact else current.size,
-                    ).withSplit()
+                    // Nothing else to say: take the window down entirely rather
+                    // than leaving a resting pill behind after a dismiss.
+                    val size = when {
+                        fallback != null -> current.size
+                        current.size == IslandSize.Expanded -> IslandSize.Hidden
+                        chargingVisible -> IslandSize.Compact
+                        else -> IslandSize.Hidden
+                    }
+                    if (size == IslandSize.Hidden) {
+                        IslandState.Hidden.copy(
+                            batteryPercent = current.batteryPercent,
+                            isCharging = current.isCharging,
+                            media = current.media,
+                        )
+                    } else {
+                        current.copy(
+                            notification = null,
+                            activity = fallback ?: IslandActivity.Idle,
+                            size = size,
+                        ).withSplit()
+                    }
                 } else {
                     current.copy(notification = null).withSplit()
                 }
@@ -248,6 +343,14 @@ object IslandStateManager {
         }
 
         lastNotification = notification
+        notificationActive = true
+
+        // Transient: a mirrored notification dismisses itself after 4 seconds.
+        // Expanding the card restarts the countdown, so a card the user is
+        // reading never vanishes mid-gesture.
+        handler.removeCallbacks(expireNotification)
+        handler.postDelayed(expireNotification, NOTIFICATION_VISIBLE_MS)
+
         _state.update { current ->
             val size = when {
                 current.size == IslandSize.Expanded && current.activity == IslandActivity.Notification ->
@@ -269,6 +372,22 @@ object IslandStateManager {
         }
     }
 
+    /**
+     * Keeps the notification alive while the user is holding / inspecting the
+     * expanded card: the 4 second auto-dismiss timer is pushed back.
+     */
+    fun keepNotificationAlive() {
+        if (lastNotification == null || !notificationActive) return
+        handler.removeCallbacks(expireNotification)
+        handler.postDelayed(expireNotification, NOTIFICATION_VISIBLE_MS)
+    }
+
+    /** True while the transient charging pill is still inside its window. */
+    val isChargingPillVisible: Boolean get() = chargingVisible && lastCharging
+
+    /** True while the notification pill is still inside its window. */
+    val isNotificationActive: Boolean get() = notificationActive
+
     /** Clears the media slot (the session died or mirroring was turned off). */
     fun clearMedia() = onMediaChanged(null)
 
@@ -279,11 +398,15 @@ object IslandStateManager {
     fun invalidateBatteryCache() {
         lastBatteryPercent = -1
         lastCharging = false
+        chargingVisible = false
+        handler.removeCallbacks(expireCharging)
     }
 
     /** Drops every cached event — used when the user disables all features. */
     fun invalidateAll() {
         invalidateBatteryCache()
+        notificationActive = false
+        handler.removeCallbacks(expireNotification)
         lastMedia = null
         lastNotification = null
     }
@@ -313,8 +436,11 @@ object IslandStateManager {
 
     /** Every activity that currently has live content, highest priority first. */
     private fun liveActivities(): List<IslandActivity> = buildList {
-        if (lastCharging) add(IslandActivity.Charging)
-        if (lastNotification != null) add(IslandActivity.Notification)
+        // Charging and notifications are transient: they only count as "live"
+        // while inside their visibility window, so a dismiss falls through to
+        // media (or hides the window) instead of snapping straight back.
+        if (lastCharging && chargingVisible) add(IslandActivity.Charging)
+        if (lastNotification != null && notificationActive) add(IslandActivity.Notification)
         if (lastMedia != null) add(IslandActivity.Media)
     }.sortedBy { activity -> compactPriority.indexOf(activity).let { if (it < 0) Int.MAX_VALUE else it } }
 

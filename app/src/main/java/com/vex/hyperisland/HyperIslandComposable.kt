@@ -1,6 +1,7 @@
 package com.vex.hyperisland
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.SpringSpec
@@ -13,6 +14,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -52,7 +55,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -66,17 +68,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
-/** HyperOS 4 "soft glass" material constants. */
+/** HyperOS 4 "OLED black" material constants. */
 object IslandStyle {
-    /** Translucent near-black glass body. */
-    val GlassFill = Color(0xEB0B0B0E)
+    /**
+     * Solid pure black body. Deliberately fully opaque: any translucency let the
+     * app behind the pill bleed through, which read as mud on OLED panels.
+     */
+    val GlassFill = Color(0xFF000000)
 
-    /** Hairline white border at ~15% opacity. */
-    val GlassStroke = Color(0x26FFFFFF)
-
-    /** Top-edge specular sheen layered over the fill. */
-    val GlassSheenTop = Color(0x14FFFFFF)
-    val GlassSheenBottom = Color(0x00FFFFFF)
+    /** Subtle 1dp hairline so the black pill still separates from dark apps. */
+    val GlassStroke = Color(0x1FFFFFFF)
 
     /** Charging accent — HyperOS green. */
     val ChargingGreen = Color(0xFF32D74B)
@@ -92,16 +93,26 @@ object IslandStyle {
 
     /** 120 Hz-tuned spring used for every geometry transition. */
     fun <T> physics(): SpringSpec<T> =
-        spring(dampingRatio = 0.72f, stiffness = 380f)
+        spring(dampingRatio = 0.78f, stiffness = 420f)
 
     /** Slightly bouncier spring for the detached split bubble. */
     fun <T> bubblePhysics(): SpringSpec<T> =
-        spring(dampingRatio = 0.55f, stiffness = 320f)
+        spring(dampingRatio = 0.62f, stiffness = 360f)
+
+    /** Spring used by content cross-fades and the size transform. */
+    fun <T> contentPhysics(): SpringSpec<T> =
+        spring(dampingRatio = 0.78f, stiffness = 420f)
 
     const val EXPANDED_CORNER_DP = 30f
     const val EXPANDED_HEIGHT_DP = 104f
     const val EXPANDED_MIN_WIDTH_DP = 240f
     const val EXPANDED_MAX_WIDTH_DP = 420f
+
+    /** Minimum distance the expanded card keeps from the top screen edge. */
+    const val EXPANDED_TOP_CLEARANCE_DP = 44f
+
+    /** Extra clearance added on top of the user's [IslandSettings.yOffset]. */
+    const val EXPANDED_TOP_GAP_DP = 12f
 
     /** Diameter of the detached split-pill bubble. */
     const val BUBBLE_DP = 30f
@@ -109,6 +120,30 @@ object IslandStyle {
     /** Gap between the primary pill and the split bubble / bounce travel. */
     const val BUBBLE_GAP_DP = 8f
     const val BUBBLE_BOUNCE_DP = 6f
+
+    /**
+     * Top offset (dp) the expanded card is laid out at: clears the status bar /
+     * punch-hole cutout and follows the user's pill offset.
+     */
+    fun expandedTopDp(settings: IslandSettings): Float =
+        maxOf(
+            EXPANDED_TOP_CLEARANCE_DP,
+            settings.yOffset.coerceAtLeast(0) + EXPANDED_TOP_GAP_DP,
+        )
+
+    /**
+     * Height (dp) the overlay container needs so the expanded card — plus its
+     * trailing split bubble — always fits without the window ever resizing.
+     */
+    fun containerHeightDp(settings: IslandSettings): Float =
+        expandedTopDp(settings) + EXPANDED_HEIGHT_DP + BUBBLE_GAP_DP + BUBBLE_DP + 12f
+
+    /**
+     * Top offset (dp) of the resting pill: the user's configured offset, or the
+     * expanded card's clearance in the compact window.
+     */
+    fun compactTopDp(settings: IslandSettings): Float =
+        settings.yOffset.coerceAtLeast(0).toFloat()
 }
 
 /**
@@ -117,8 +152,16 @@ object IslandStyle {
  * Rendered inside the accessibility service's ComposeView, but it is a plain
  * composable so it can also be previewed from the dashboard.
  *
- * @param expandedWindow when true the composition fills the screen and draws a
- *   transparent scrim behind the card, so a tap "outside" can collapse it.
+ * The window it lives in never changes size (see
+ * `HyperIslandAccessibilityService.buildLayoutParams`): it is a fixed, fully
+ * transparent container, so opening and closing the card is a pure Compose
+ * animation with no WindowManager relayout — the source of the old stutter.
+ *
+ * @param expandedWindow when true the container is tall enough to host the
+ *   expanded card and an invisible full-width scrim catches "tap outside" taps.
+ * @param onExpandedInteraction fires while the card is being inspected, so a
+ *   transient activity (a mirrored notification) is not pulled out from under
+ *   the user mid-read.
  */
 @Composable
 fun HyperIslandComposable(
@@ -131,12 +174,23 @@ fun HyperIslandComposable(
     autoCollapse: Boolean = true,
     onMediaAction: (IslandMediaAction) -> Unit = {},
     onNotificationDismiss: () -> Unit = {},
+    onExpandedInteraction: () -> Unit = {},
 ) {
     val expanded = state.size == IslandSize.Expanded
+    val expandProgress by animateFloatAsState(
+        targetValue = if (expanded) 1f else 0f,
+        animationSpec = IslandStyle.physics(),
+        label = "islandExpand",
+    )
 
     // 5 second auto-collapse whenever the island is expanded.
     LaunchedEffect(expanded, state.activity, state.title, autoCollapse) {
         if (expanded && autoCollapse) {
+            // The card is on screen for the whole window, so any transient
+            // activity it shows gets its dismiss timer restarted: a
+            // notification the user tapped open must not vanish while it is
+            // being read.
+            onExpandedInteraction()
             delay(IslandStateManager.AUTO_COLLAPSE_MS)
             onDismiss()
         }
@@ -170,48 +224,77 @@ fun HyperIslandComposable(
         animationSpec = springSpec,
         label = "islandCorner",
     )
+    // The card glides down from the pill's resting offset to the expanded
+    // offset (status-bar clearance) instead of snapping between the two.
+    val animatedTop by animateDpAsState(
+        targetValue = if (expanded) {
+            IslandStyle.expandedTopDp(settings).dp
+        } else {
+            IslandStyle.compactTopDp(settings).dp
+        },
+        animationSpec = springSpec,
+        label = "islandTop",
+    )
 
     val accent = accentFor(state)
 
+    // Subtle scale + fade on the card itself, so a dismissal reads as an exit
+    // even when the auto-dismiss timer fires with no user interaction.
+    val cardScale = 0.94f + 0.06f * expandProgress
+    val cardAlpha = 0.55f + 0.45f * expandProgress
+
     val island: @Composable () -> Unit = {
-        IslandSurface(
-            state = state,
-            width = animatedWidth,
-            height = animatedHeight,
-            corner = animatedCorner,
-            accent = accent,
-            onTapIsland = onTapIsland,
-            onMediaAction = onMediaAction,
-            onNotificationDismiss = onNotificationDismiss,
-        )
+        Box(
+            modifier = Modifier.graphicsLayer {
+                scaleX = cardScale
+                scaleY = cardScale
+                alpha = cardAlpha.coerceIn(0f, 1f)
+            },
+        ) {
+            IslandSurface(
+                state = state,
+                width = animatedWidth,
+                height = animatedHeight,
+                corner = animatedCorner,
+                accent = accent,
+                onTapIsland = onTapIsland,
+                onMediaAction = onMediaAction,
+                onNotificationDismiss = onNotificationDismiss,
+            )
+        }
     }
 
-    if (expandedWindow) {
-        // Full-screen, fully transparent scrim. Any tap that misses the card
-        // collapses the island.
+    // One layout for both states: the overlay window is a fixed-size container,
+    // so the island is positioned by a top padding inside it. Expressed in a
+    // single tree, the compact -> expanded swap is a pure geometry animation
+    // instead of the content being re-parented half way through the spring.
+    val scrimInteraction = remember { MutableInteractionSource() }
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            // Transparent scrim, only live while the card is open: a tap that
+            // misses the card dismisses it. In the compact state the scrim is
+            // inert, and the window's touchable region already excludes the
+            // empty part of the container.
+            .then(
+                if (expandedWindow) {
+                    Modifier.clickable(
+                        interactionSource = scrimInteraction,
+                        indication = null,
+                        onClick = onDismiss,
+                    )
+                } else {
+                    Modifier
+                }
+            ),
+        contentAlignment = Alignment.TopCenter,
+    ) {
         Box(
-            modifier = modifier
-                .fillMaxSize()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss,
-                ),
-            contentAlignment = Alignment.TopCenter,
+            modifier = Modifier
+                .padding(top = animatedTop)
+                .offset(x = settings.xOffset.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(
-                modifier = Modifier
-                    .padding(top = settings.yOffset.dp.coerceAtLeast(0.dp))
-                    .offset(x = settings.xOffset.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                island()
-            }
-        }
-    } else {
-        // Compact window: the service sizes the window to the pill (+ bubble),
-        // so the card is simply centred inside it.
-        Box(modifier = modifier, contentAlignment = Alignment.Center) {
             island()
         }
     }
@@ -332,11 +415,6 @@ private fun IslandSurface(
                     }
                     .clip(RoundedCornerShape(percent = 50))
                     .background(IslandStyle.GlassFill)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(IslandStyle.GlassSheenTop, IslandStyle.GlassSheenBottom)
-                        )
-                    )
                     .border(1.dp, IslandStyle.GlassStroke, RoundedCornerShape(percent = 50))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
@@ -407,13 +485,9 @@ private fun IslandCard(
         modifier = Modifier
             .size(width = width, height = height)
             .clip(shape)
+            // Solid pure black (fully opaque) so nothing behind the pill bleeds
+            // through; the hairline border keeps its edge readable on dark apps.
             .background(IslandStyle.GlassFill)
-            // Specular sheen gives the "soft glass" read on top of the fill.
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(IslandStyle.GlassSheenTop, IslandStyle.GlassSheenBottom)
-                )
-            )
             .border(width = 1.dp, color = IslandStyle.GlassStroke, shape = shape)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -425,8 +499,21 @@ private fun IslandCard(
         AnimatedContent(
             targetState = state.activity to expanded,
             transitionSpec = {
-                fadeIn(animationSpec = tween(durationMillis = 140)) togetherWith
-                    fadeOut(animationSpec = tween(durationMillis = 90))
+                // Fade + size transform on the same 120 Hz spring as the card
+                // geometry, so the content never snaps against the frame.
+                (fadeIn(animationSpec = IslandStyle.contentPhysics()) +
+                    scaleIn(
+                        initialScale = 0.92f,
+                        animationSpec = IslandStyle.contentPhysics(),
+                    )) togetherWith
+                    (fadeOut(animationSpec = tween(durationMillis = 110)) +
+                        scaleOut(
+                            targetScale = 0.96f,
+                            animationSpec = tween(durationMillis = 110),
+                        )) using SizeTransform(
+                    clip = false,
+                    sizeAnimationSpec = { _, _ -> IslandStyle.contentPhysics() },
+                )
             },
             label = "islandContent",
         ) { (activity, isExpanded) ->
@@ -640,7 +727,7 @@ private fun ExpandedContent(
                 }")
 
                 IslandActivity.Test -> "Test Island" to
-                    "HyperOS 4 soft glass · live preview"
+                    "HyperOS 4 · OLED black · live preview"
 
                 IslandActivity.Idle -> "HyperIsland" to "Tap outside to dismiss"
 
