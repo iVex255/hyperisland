@@ -84,6 +84,7 @@ fun HyperIslandDashboard(
     onNotificationsEnabledChange: (Boolean) -> Unit,
     onAutoExpandChange: (Boolean) -> Unit,
     onReset: () -> Unit,
+    onTestIsland: () -> Boolean,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -263,9 +264,14 @@ fun HyperIslandDashboard(
 
             FilledTonalButton(
                 onClick = {
+                    val dispatched = onTestIsland()
                     scope.launch {
                         snackbarHostState.showSnackbar(
-                            "Test Island coming soon — overlay service not implemented yet"
+                            if (dispatched) {
+                                "Island preview shown — tap outside or wait 5s to dismiss"
+                            } else {
+                                "Enable the HyperIsland accessibility service first"
+                            }
                         )
                     }
                 },
@@ -289,7 +295,9 @@ fun HyperIslandDashboard(
             }
 
             Text(
-                text = "Phase 1 · Settings only. Overlay and notification services are not wired up yet.",
+                text = "Phase 2 · Accessibility overlay engine, HyperOS 4 soft-glass " +
+                    "physics and charging events are live. Media and notification " +
+                    "mirroring arrive in Phase 3.",
                 style = MaterialTheme.typography.bodySmall,
                 color = HyperColors.TextSecondary,
                 modifier = Modifier.padding(horizontal = 4.dp)

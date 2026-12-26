@@ -1,0 +1,327 @@
+package com.vex.hyperisland
+
+import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.os.BatteryManager
+import android.os.Build
+import android.util.Log
+import android.view.Gravity
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+
+/**
+ * The core of HyperIsland: an accessibility service that owns a single
+ * `TYPE_ACCESSIBILITY_OVERLAY` window containing a Compose island.
+ *
+ * Responsibilities:
+ *  - attach / detach the Compose window as [IslandState] becomes visible,
+ *  - keep the window geometry in sync with [IslandPreferences],
+ *  - listen for charging events so the island can react to the plug,
+ *  - apply HyperOS 4 style background blur (Android 12+).
+ */
+class HyperIslandAccessibilityService : AccessibilityService() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var preferences: IslandPreferences
+
+    private var islandView: IslandComposeView? = null
+
+    /** Latest persisted geometry, mirrored from DataStore. */
+    private var currentSettings: IslandSettings = IslandSettings()
+
+    private var receiverRegistered = false
+
+    /** True while the island window is currently on screen. */
+    private var windowAttached = false
+
+    /**
+     * Dynamic receiver for power/battery events. Registered in
+     * [onServiceConnected] and unregistered in [onDestroy] so it never leaks.
+     */
+    private val chargingReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!currentSettings.chargingEnabled) return
+
+            when (intent.action) {
+                Intent.ACTION_POWER_CONNECTED -> {
+                    // Plug: read the sticky battery intent for the live level and
+                    // auto-expand when the user asked for it.
+                    val sticky = currentBatteryIntent()
+                    val percent = sticky?.batteryPercent()?.takeIf { it > 0 }
+                        ?: currentBatteryPercent()
+                    IslandStateManager.onBatteryEvent(
+                        percent = percent,
+                        charging = true,
+                        expanded = currentSettings.autoExpand,
+                    )
+                }
+
+                Intent.ACTION_POWER_DISCONNECTED -> {
+                    IslandStateManager.onBatteryEvent(
+                        percent = currentBatteryPercent(),
+                        charging = false,
+                    )
+                }
+
+                Intent.ACTION_BATTERY_CHANGED -> {
+                    IslandStateManager.onBatteryIntent(intent, expanded = false)
+                }
+            }
+        }
+    }
+
+    /* ------------------------------------------------------------ lifecycle */
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        preferences = IslandPreferences(applicationContext)
+
+        registerChargingReceiver()
+        observeSettings()
+        observeState()
+
+        // Seed the island from the sticky battery broadcast so it appears the
+        // moment the service is enabled while plugged in.
+        val sticky = registerReceiver(null, batteryIntentFilter())
+        if (sticky != null && currentSettings.chargingEnabled) {
+            IslandStateManager.onBatteryIntent(sticky, expanded = false)
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Phase 3 will use these events for foreground-app awareness.
+    }
+
+    override fun onInterrupt() {
+        // Nothing to interrupt; the island is purely event driven.
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        unregisterChargingReceiver()
+        detachWindow()
+        IslandStateManager.hide()
+        IslandStateManager.invalidateBatteryCache()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        unregisterChargingReceiver()
+        detachWindow()
+        islandView?.dispose()
+        islandView = null
+        isRunning = false
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    /* -------------------------------------------------------------- observe */
+
+    /** Keeps window geometry (and therefore the pill size) in sync with settings. */
+    private fun observeSettings() {
+        scope.launch {
+            preferences.settings.collect { settings ->
+                if (settings != currentSettings) {
+                    currentSettings = settings
+                    updateWindowLayout()
+                }
+            }
+        }
+    }
+
+    /** Attaches / detaches / resizes the window as the island state changes. */
+    private fun observeState() {
+        scope.launch {
+            IslandStateManager.state.collect { state ->
+                if (state.isVisible) {
+                    if (!windowAttached) attachWindow() else updateWindowLayout()
+                } else if (windowAttached) {
+                    detachWindow()
+                }
+            }
+        }
+    }
+
+    /* --------------------------------------------------------------- window */
+
+    @SuppressLint("RtlHardcoded")
+    private fun buildLayoutParams(state: IslandState): WindowManager.LayoutParams {
+        val expanded = state.size == IslandSize.Expanded
+
+        val params = WindowManager.LayoutParams().apply {
+            type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+            format = PixelFormat.TRANSLUCENT
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+
+            // Draw over the camera cutout instead of being pushed below it.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+
+            // Android 12+: real background blur behind the translucent pill.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setBackgroundBlurRadius(BLUR_RADIUS)
+            }
+
+            if (expanded) {
+                // Full-bleed scrim so a tap "outside" the card can dismiss it.
+                width = WindowManager.LayoutParams.MATCH_PARENT
+                height = WindowManager.LayoutParams.MATCH_PARENT
+                x = 0
+                y = 0
+            } else {
+                width = currentSettings.pillWidth.dpToPx()
+                height = currentSettings.pillHeight.dpToPx()
+                x = currentSettings.xOffset.dpToPx()
+                y = currentSettings.yOffset.dpToPx()
+            }
+        }
+        return params
+    }
+
+    private fun attachWindow() {
+        if (windowAttached) return
+        val state = IslandStateManager.current
+
+        val view = islandView ?: IslandComposeView(this).also { islandView = it }
+        val params = buildLayoutParams(state)
+
+        view.setIslandContent {
+            IslandOverlayContent()
+        }
+
+        try {
+            windowManager.addView(view, params)
+            windowAttached = true
+            isRunning = true
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to attach island window", t)
+            windowAttached = false
+            isRunning = false
+        }
+    }
+
+    private fun updateWindowLayout() {
+        if (!windowAttached) return
+        val view = islandView ?: return
+        val params = buildLayoutParams(IslandStateManager.current)
+        try {
+            windowManager.updateViewLayout(view, params)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to update island window", t)
+        }
+    }
+
+    /**
+     * Collapses on a power unplug / battery change, but leaves a user-driven
+     * expansion alone until the Compose auto-collapse timer fires.
+     */
+    private fun detachWindow() {
+        if (!windowAttached) return
+        val view = islandView
+        try {
+            if (view != null) windowManager.removeViewImmediate(view)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to detach island window", t)
+        } finally {
+            windowAttached = false
+            isRunning = false
+            view?.pauseContent()
+        }
+    }
+
+    /* -------------------------------------------------------------- battery */
+
+    private fun registerChargingReceiver() {
+        if (receiverRegistered) return
+        registerReceiver(chargingReceiver, batteryIntentFilter())
+        receiverRegistered = true
+    }
+
+    private fun unregisterChargingReceiver() {
+        if (!receiverRegistered) return
+        try {
+            unregisterReceiver(chargingReceiver)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Charging receiver already unregistered", t)
+        } finally {
+            receiverRegistered = false
+        }
+    }
+
+    private fun currentBatteryIntent(): Intent? = registerReceiver(null, batteryIntentFilter())
+
+    private fun currentBatteryPercent(): Int {
+        val manager = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val capacity = manager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+        if (capacity in 0..100) return capacity
+        return currentBatteryIntent()?.batteryPercent() ?: 0
+    }
+
+    private fun Int.dpToPx(): Int =
+        (this * resources.displayMetrics.density).toInt().coerceAtLeast(1)
+
+    companion object {
+        private const val TAG = "HyperIsland"
+        private const val BLUR_RADIUS = 30
+
+        /** True when the accessibility overlay service is currently running. */
+        var isRunning: Boolean = false
+            private set
+    }
+}
+
+/** The Compose content hosted inside the overlay window. */
+@Composable
+private fun IslandOverlayContent() {
+    val state by IslandStateManager.state.collectAsState()
+    val settings = rememberIslandSettings()
+
+    HyperIslandComposable(
+        state = state,
+        settings = settings,
+        onTapIsland = {
+            if (state.size == IslandSize.Expanded) {
+                IslandStateManager.collapse()
+            } else {
+                IslandStateManager.expand()
+            }
+        },
+        onDismiss = { IslandStateManager.collapse() },
+        expandedWindow = state.size == IslandSize.Expanded,
+    )
+}
+
+/** Reads the persisted settings inside the overlay composition. */
+@Composable
+private fun rememberIslandSettings(): IslandSettings {
+    val context = LocalContext.current
+    val preferences = remember(context) { IslandPreferences(context) }
+    val flow = remember(preferences) { preferences.settings }
+    val settings by produceState(initialValue = IslandSettings(), key1 = flow) {
+        flow.collect { value = it }
+    }
+    return settings
+}

@@ -38,6 +38,20 @@ class IslandViewModel(application: Application) : AndroidViewModel(application) 
 
     fun resetToDefaults() = launch { preferences.resetToDefaults() }
 
+    /**
+     * Fires a live preview on the island overlay.
+     *
+     * @return true when the accessibility service is attached and the preview
+     *   was dispatched, false when the service is not running.
+     */
+    fun testIsland(): Boolean {
+        if (!isServiceAttached()) return false
+        return IslandStateManager.runTestEvent()
+    }
+
+    /** True when the accessibility overlay service is attached and drawing. */
+    fun isServiceAttached(): Boolean = HyperIslandAccessibilityService.isRunning
+
     private fun launch(block: suspend () -> Unit) {
         viewModelScope.launch { block() }
     }

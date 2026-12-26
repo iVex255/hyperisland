@@ -30,7 +30,8 @@ class MainActivity : ComponentActivity() {
                     onChargingEnabledChange = viewModel::setChargingEnabled,
                     onNotificationsEnabledChange = viewModel::setNotificationsEnabled,
                     onAutoExpandChange = viewModel::setAutoExpand,
-                    onReset = viewModel::resetToDefaults
+                    onReset = viewModel::resetToDefaults,
+                    onTestIsland = viewModel::testIsland
                 )
             }
         }

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Minimal accessibility configuration for HyperIsland.
+
+  The service does not inspect screen content: it only needs a privileged
+  process in which a TYPE_ACCESSIBILITY_OVERLAY window can be attached on top
+  of the status bar and the display cutout.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="100"
+    android:settingsActivity="com.vex.hyperisland.MainActivity" />

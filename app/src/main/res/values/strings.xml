@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">HyperIsland</string>
+    <string name="accessibility_service_label">HyperIsland Overlay</string>
+    <string name="accessibility_service_description">Draws the HyperIsland dynamic pill over the status bar. Required for the floating island overlay.</string>
 </resources>

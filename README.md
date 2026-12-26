@@ -4,22 +4,43 @@ A Dynamic Island / HyperOS-style floating overlay for Android, written in Kotlin
 
 Package: `com.vex.hyperisland`
 
-## Status — Phase 1
+## Status — Phase 2
 
-This phase ships **project setup, CI, and the settings UI only**. The overlay window and
-notification/media listeners are intentionally not implemented yet.
+Phase 1 (settings UI) is complete, and Phase 2 adds the **core accessibility overlay
+engine**, the **HyperOS 4 soft-glass physics** and **charging events**. Media and
+notification mirroring remain Phase 3 work.
 
 What works today:
 
-- Dark HyperOS-style dashboard (Material 3, Compose)
-- Permission cards for **Accessibility Service** and **Notification Access**, each with a
-  button that opens the matching system settings screen, plus live granted/not-granted state
-  that refreshes when you return to the app
-- Live sliders for **Y-Offset**, **X-Offset**, **Pill Width**, and **Pill Height**, with an
-  on-screen island preview
-- Feature toggles: media controls, charging indicator, notification mirroring, auto expand
-- A **Test Island** placeholder button
-- All values persisted through Preferences DataStore
+- `HyperIslandAccessibilityService` — owns a single `TYPE_ACCESSIBILITY_OVERLAY` window
+  (`FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS`,
+  `LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES`, plus `setBackgroundBlurRadius(30)` on
+  Android 12+). The window is attached, resized and removed as island state changes, and
+  its geometry follows `IslandPreferences` live.
+- `IslandComposeView` — a `ComposeView` that supplies its own `LifecycleOwner`,
+  `ViewModelStoreOwner` and `SavedStateRegistryOwner` so Compose can compose inside a
+  service-owned window.
+- `IslandState` / `IslandStateManager` — a singleton `StateFlow` state machine with
+  `Hidden` / `Compact` / `Expanded` sizes and `Idle` / `Charging` / `Notification` /
+  `Media` / `Test` activities.
+- `HyperIslandComposable` — HyperOS 4 soft-glass pill: `#EB0B0B0E` body, 1dp `#26FFFFFF`
+  border, specular top sheen, 120 Hz-tuned `spring(dampingRatio = 0.72f, stiffness = 380f)`
+  transitions, tap to expand, tap outside to dismiss, 5 second auto-collapse.
+- A dynamic `BroadcastReceiver` inside the service handling `ACTION_POWER_CONNECTED`,
+  `ACTION_POWER_DISCONNECTED` and `ACTION_BATTERY_CHANGED`, showing a charging pill with
+  the battery percentage and a green accent.
+- The dashboard **Test Island** button now triggers a real live preview on the overlay.
+- Dark HyperOS-style dashboard (Material 3, Compose) with permission cards, geometry
+  sliders, feature toggles and DataStore persistence.
+
+## How it works
+
+1. Enable **HyperIsland Overlay** in System settings → Accessibility. The service connects
+   and registers its charging receiver.
+2. Plug in a charger — the island attaches above the status bar, shows the battery
+   percentage and expands if *Auto Expand* is on.
+3. Tap the island to expand it, tap anywhere outside (or wait 5 seconds) to collapse.
+4. Use **Test Island** in the app to fire a live preview at any time.
 
 ## Build configuration
 
@@ -46,6 +67,21 @@ What works today:
 | `chargingEnabled` | true |
 | `notificationsEnabled` | true |
 | `autoExpand` | true |
+
+## Source layout
+
+| File | Purpose |
+| --- | --- |
+| `MainActivity.kt` | Compose host for the dashboard |
+| `DashboardScreen.kt` | Settings UI |
+| `IslandPreferences.kt` | DataStore-backed settings |
+| `IslandViewModel.kt` | Settings + test-event bridge |
+| `IslandState.kt` | Immutable island state model |
+| `IslandStateManager.kt` | Singleton `StateFlow` state machine |
+| `HyperIslandComposable.kt` | HyperOS 4 soft-glass island UI |
+| `IslandOwnerHost.kt` | ComposeView with service-hosted owners |
+| `HyperIslandAccessibilityService.kt` | Overlay window + charging receiver |
+| `Permissions.kt` | Permission detection + settings intents |
 
 ## Building
 
