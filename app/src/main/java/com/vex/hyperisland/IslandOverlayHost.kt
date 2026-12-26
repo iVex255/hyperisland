@@ -1,8 +1,6 @@
 package com.vex.hyperisland
 
 import android.content.Context
-import android.graphics.Rect
-import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.ComposeView
@@ -47,32 +45,14 @@ class IslandOverlayHost(context: Context) :
     private var contentInstalled = false
 
     /**
-     * Where taps are allowed to land, in this view's coordinate space.
+     * Invoked once this view has been measured, and again on every size change.
      *
-     * The window itself is deliberately larger than what is drawn on screen: it
-     * is a fixed-size, fully transparent container, so expanding the card is a
-     * pure Compose animation and never a WindowManager relayout. That would
-     * normally mean the invisible rest of the container swallows every touch
-     * underneath it, which is what the touchable region exists to prevent.
-     *
-     * `null` means "no restriction": the whole window accepts touches, which is
-     * what an expanded card wants so its scrim can catch an outside tap.
+     * The overlay window's touchable region is expressed in this view's
+     * coordinate space, so it cannot be computed until the first layout pass has
+     * produced a size. The service owns the window and its layout params; this
+     * host only reports that the bounds it needs now exist.
      */
-    private var touchableRegion: Rect? = null
-
-    /**
-     * Publishes [touchableRegion] as the window's touchable insets.
-     *
-     * This is the public, relayout-free way to narrow a window's hit area: the
-     * WindowManager asks the view tree for the region during the normal
-     * traversal, so nothing about the window's size, position or surface ever
-     * changes — which is the entire point of the fixed-size container.
-     */
-    private val insetsListener = ViewTreeObserver.OnComputeInternalInsetsListener { info ->
-        val region = touchableRegion ?: return@OnComputeInternalInsetsListener
-        info.setTouchableInsets(ViewTreeObserver.InternalInsetsInfo.TOUCHABLE_INSETS_REGION)
-        info.touchableRegion.set(region)
-    }
+    var onBoundsChanged: (() -> Unit)? = null
 
     init {
         // The composition must survive the detach/re-attach cycles driven by the
@@ -110,30 +90,14 @@ class IslandOverlayHost(context: Context) :
         lifecycleRegistry.currentState = Lifecycle.State.RESUMED
     }
 
-    /**
-     * Narrows the window's hit area to [region] (window coordinates), or
-     * releases the restriction with `null`.
-     */
-    fun setTouchableRegion(region: Rect?) {
-        if (touchableRegion == region) return
-        touchableRegion = region
-        // The insets are read during a traversal, and only a traversal can push
-        // them to the WindowManager. This is not a window resize: the window
-        // keeps its exact size and position, only its hit area changes.
-        requestLayout()
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        viewTreeObserver.addOnComputeInternalInsetsListener(insetsListener)
-    }
-
     override fun onDetachedFromWindow() {
-        if (viewTreeObserver.isAlive) {
-            viewTreeObserver.removeOnComputeInternalInsetsListener(insetsListener)
-        }
         pauseContent()
         super.onDetachedFromWindow()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        onBoundsChanged?.invoke()
     }
 
     /** Suspends composition while the window is detached. */

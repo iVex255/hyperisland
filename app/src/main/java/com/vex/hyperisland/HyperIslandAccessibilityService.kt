@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Region
 import android.os.BatteryManager
 import android.os.Build
 import android.util.Log
@@ -55,6 +56,16 @@ class HyperIslandAccessibilityService : AccessibilityService() {
 
     /** True while the island window is currently on screen. */
     private var windowAttached = false
+
+    /**
+     * The params the window was added with.
+     *
+     * Kept because the touchable region has to be written into the very same
+     * params object for `updateViewLayout` to carry it, and because every other
+     * field must stay put: the window's size and position never change after
+     * [attachWindow].
+     */
+    private var appliedParams: WindowManager.LayoutParams? = null
 
     /**
      * Dynamic receiver for power/battery events. Registered in
@@ -246,11 +257,26 @@ class HyperIslandAccessibilityService : AccessibilityService() {
      *
      * Only ever called on a state or settings change — never per frame — so the
      * hit area follows the card's rest position, not its mid-flight geometry.
-     * The two ends of the animation are the only places a tap can start from.
+     * The two ends of the animation are the only places a tap can start from,
+     * which is why this is not a source of the relayout stutter.
      */
     private fun updateTouchableRegion(state: IslandState) {
+        if (!windowAttached) return
         val view = islandView ?: return
-        view.setTouchableRegion(touchableRegionFor(view, state))
+        val params = appliedParams ?: return
+
+        // `touchableRegion` is a Region, and an *empty* region means the window
+        // accepts no touches at all — so "no restriction" has to be spelled out
+        // as the window's own bounds rather than left empty.
+        val region = touchableRegionFor(view, state)
+            ?: Region().apply { set(0, 0, view.width, view.height) }
+
+        if (!setTouchableRegionCompat(params, region)) return
+        try {
+            windowManager.updateViewLayout(view, params)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to apply the island touchable region", t)
+        }
     }
 
     /**
@@ -264,7 +290,7 @@ class HyperIslandAccessibilityService : AccessibilityService() {
      *    [IslandStyle.BUBBLE_BOUNCE_DP], which the region allows for up front
      *    instead of tracking it frame by frame.
      */
-    private fun touchableRegionFor(view: IslandOverlayHost, state: IslandState): Rect? {
+    private fun touchableRegionFor(view: IslandOverlayHost, state: IslandState): Region? {
         // Expanded: the card needs a full-width scrim to catch "tap outside to
         // dismiss", so the whole container stays touchable.
         if (state.size == IslandSize.Expanded) return null
@@ -289,13 +315,16 @@ class HyperIslandAccessibilityService : AccessibilityService() {
         val top = currentSettings.yOffset * density
         val drift = if (state.hasSplit) IslandStyle.BUBBLE_BOUNCE_DP * density else 0f
 
-        val region = Rect(
+        val bounds = Rect(
             (centerX - halfPill - bubbleReach - slop).toInt().coerceAtLeast(0),
             (top - slop - drift).toInt().coerceAtLeast(0),
             (centerX + halfPill + bubbleReach + slop).toInt().coerceAtMost(view.width),
             (top + cardH + slop + drift).toInt().coerceAtMost(view.height),
         )
-        return region.takeIf { !it.isEmpty } ?: Rect(0, 0, view.width, view.height)
+        return bounds.takeIf { !it.isEmpty }?.let { rect ->
+            // `Region(Rect)` is not public API; the region is built by union.
+            Region().apply { set(rect) }
+        }
     }
 
     private fun attachWindow() {
@@ -307,11 +336,13 @@ class HyperIslandAccessibilityService : AccessibilityService() {
         view.setIslandContent {
             IslandOverlayContent()
         }
+        view.onBoundsChanged = { updateTouchableRegion(IslandStateManager.current) }
 
         try {
             windowManager.addView(view, params)
             windowAttached = true
             isRunning = true
+            appliedParams = params
         } catch (t: Throwable) {
             Log.w(TAG, "Unable to attach island window", t)
             windowAttached = false
@@ -319,10 +350,10 @@ class HyperIslandAccessibilityService : AccessibilityService() {
             return
         }
 
-        // The view tree has no bounds until its first traversal, and the
-        // touchable region is expressed in those bounds, so the region is
-        // refined once the host has been measured.
-        view.post { updateTouchableRegion(IslandStateManager.current) }
+        // The touchable region is expressed in the host's own coordinates, so it
+        // can only be computed after the first layout pass — onBoundsChanged
+        // fires then and refines whatever was set here.
+        updateTouchableRegion(IslandStateManager.current)
     }
 
     /**
@@ -359,6 +390,7 @@ class HyperIslandAccessibilityService : AccessibilityService() {
         } finally {
             windowAttached = false
             isRunning = false
+            appliedParams = null
             view?.pauseContent()
         }
     }
@@ -400,6 +432,33 @@ class HyperIslandAccessibilityService : AccessibilityService() {
         /** True when the accessibility overlay service is currently running. */
         var isRunning: Boolean = false
             private set
+
+        /**
+         * Sets `WindowManager.LayoutParams#touchableRegion`.
+         *
+         * The field is part of the hidden API surface — it is not in the public
+         * SDK stubs the app compiles against — so it is written reflectively.
+         *
+         * @return true when the region was stored, false when the platform does
+         *   not expose it (the window then keeps its full-size hit area).
+         */
+        private fun setTouchableRegionCompat(
+            params: WindowManager.LayoutParams,
+            region: Region,
+        ): Boolean = try {
+            val field = WindowManager.LayoutParams::class.java
+                .getDeclaredField("touchableRegion")
+            field.isAccessible = true
+            when (val current = field.get(params)) {
+                // Reuse the Region instance the platform already allocated.
+                is Region -> current.set(region)
+                else -> field.set(params, region)
+            }
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "Touchable region unavailable on this platform", t)
+            false
+        }
     }
 }
 
